@@ -1,7 +1,10 @@
 use std::{env, fs, path::PathBuf};
 use xdgen::{App, Context, FluentString};
 
+include!("build_gr08.rs");
+
 fn main() {
+    gr08_extract_action();
     let id = "com.system76.CosmicTerm";
     let ctx = Context::new("i18n", env::var("CARGO_PKG_NAME").unwrap()).unwrap();
     let app = App::new(FluentString("cosmic-terminal"))
