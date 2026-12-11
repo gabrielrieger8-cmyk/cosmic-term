@@ -1244,6 +1244,11 @@ where
                     let col = x / terminal.size().cell_width;
                     let row = y / terminal.size().cell_height;
 
+                    // A click focuses the terminal also when the program
+                    // asked for mouse reports, or the keyboard could not
+                    // come back to it by clicking.
+                    state.is_focused = true;
+
                     if is_mouse_mode {
                         state.autoscroll.stop();
                         terminal.report_mouse(
@@ -1253,8 +1258,6 @@ where
                             row as u32,
                         );
                     } else {
-                        state.is_focused = true;
-
                         // Handle left click drag
                         #[allow(clippy::collapsible_if)]
                         if let Button::Left = button {
