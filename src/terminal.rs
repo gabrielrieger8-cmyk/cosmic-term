@@ -264,6 +264,9 @@ pub struct Terminal {
     /// gr08: with `cursor_overlay`, what the block cursor shows, from the
     /// last update.
     pub cursor_cell: Option<CursorCell>,
+    /// gr08: the selected cells' (foreground, background); None swaps the
+    /// cells' own colors, as COSMIC Terminal does.
+    pub selection_colors: Option<(cosmic_text::Color, cosmic_text::Color)>,
     bold_font_weight: Weight,
     buffer: Arc<Buffer>,
     is_focused: bool,
@@ -384,6 +387,7 @@ impl Terminal {
             is_focused: true,
             cursor_overlay: false,
             cursor_cell: None,
+            selection_colors: None,
         })
     }
 
@@ -953,7 +957,10 @@ impl Terminal {
                         && range.contains(indexed.point)
                     {
                         //TODO: better handling of selection
-                        mem::swap(&mut fg, &mut bg);
+                        match self.selection_colors {
+                            Some((selection_fg, selection_bg)) => (fg, bg) = (selection_fg, selection_bg),
+                            None => mem::swap(&mut fg, &mut bg),
+                        }
                     }
 
                     // Convert foreground to linear
