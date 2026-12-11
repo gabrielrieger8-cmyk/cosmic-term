@@ -48,6 +48,11 @@ use std::{
 
 use crate::{Action, Terminal, TerminalScroll, menu::MenuState, terminal::Metadata};
 
+// gr08: declared here, not in lib.rs/main.rs, so the binary builds unchanged.
+#[path = "cursor_anim.rs"]
+pub mod cursor_anim;
+use cursor_anim::{CursorAnim, CursorAnimation, CursorFrame};
+
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Drives repeated drag updates while the pointer is outside the widget.
@@ -124,6 +129,7 @@ pub struct TerminalBox<'a, Message> {
     key_binds: &'a HashMap<KeyBind, Action>,
     sharp_corners: bool,
     disabled: bool,
+    cursor_animation: CursorAnimation,
 }
 
 impl<'a, Message> TerminalBox<'a, Message>
@@ -151,6 +157,22 @@ where
             on_window_unfocused: None,
             sharp_corners: false,
             disabled: false,
+            cursor_animation: CursorAnimation::Off,
+        }
+    }
+
+    /// gr08: kitty's cursor trail and fading blink (see `cursor_anim`).
+    pub fn cursor_animation(mut self, cursor_animation: CursorAnimation) -> Self {
+        self.cursor_animation = cursor_animation;
+        self
+    }
+
+    /// gr08: with the cursor animated, the widget draws the block cursor.
+    fn sync_cursor_overlay(&self, terminal: &mut Terminal) {
+        let overlay = self.cursor_animation != CursorAnimation::Off;
+        if terminal.cursor_overlay != overlay {
+            terminal.cursor_overlay = overlay;
+            terminal.needs_update = true;
         }
     }
 
@@ -319,6 +341,7 @@ where
         let limits = limits.width(Length::Fill).height(Length::Fill);
 
         let mut terminal = self.terminal.lock().unwrap();
+        self.sync_cursor_overlay(&mut terminal);
 
         //TODO: set size?
 
@@ -474,6 +497,7 @@ where
 
         // Ensure terminal is the right size
         terminal.resize(view_w as u32, view_h as u32);
+        self.sync_cursor_overlay(&mut terminal);
 
         // Update if needed
         if terminal.needs_update {
@@ -810,6 +834,19 @@ where
             let display_offset = term.grid().display_offset();
             let cursor = term.renderable_content().cursor;
             drop(term);
+            let color = terminal.term.lock().colors()[NamedColor::Cursor]
+                .or(terminal.colors()[NamedColor::Cursor])
+                .map(|rgb| Color::from_rgb8(rgb.r, rgb.g, rgb.b))
+                .unwrap_or(Color::WHITE); // TODO default color from theme?
+
+            // gr08: the trail, under the text, in the cursor's color; then
+            // the cursor at the blink's opacity.
+            let text_area = Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32));
+            if let Some((corners, opacity)) = state.cursor_anim.trail() {
+                draw_trail(renderer, view_position, corners, Color { a: color.a * opacity, ..color }, text_area);
+            }
+            let alpha = state.cursor_anim.alpha();
+            let color = Color { a: color.a * alpha, ..color };
 
             // Skip drawing cursor when scrolled - the cursor is below the visible viewport
             if display_offset > 0 {
@@ -817,10 +854,6 @@ where
             } else {
                 let col = cursor.point.column.0;
                 let line = cursor.point.line.0;
-                let color = terminal.term.lock().colors()[NamedColor::Cursor]
-                    .or(terminal.colors()[NamedColor::Cursor])
-                    .map(|rgb| Color::from_rgb8(rgb.r, rgb.g, rgb.b))
-                    .unwrap_or(Color::WHITE); // TODO default color from theme?
                 let width = terminal.size().cell_width;
                 let height = terminal.size().cell_height;
                 let top_left = view_position
@@ -871,7 +904,17 @@ where
                         };
                         renderer.fill_quad(quad, Color::TRANSPARENT);
                     }
-                    CursorShape::Block | CursorShape::Hidden => {} // Block is handled seperately
+                    // gr08: with the cursor animated, the focused block is
+                    // drawn here, over its cell (see Terminal::cursor_overlay)
+                    CursorShape::Block => {
+                        if let Some(cell) = &terminal.cursor_cell {
+                            let font_size = terminal.with_buffer(|buffer| buffer.metrics().font_size);
+                            let cells = if cell.wide { 2.0 } else { 1.0 };
+                            let bounds = Rectangle::new(top_left, Size::new(width * cells, height));
+                            draw_block_cursor(renderer, cell, bounds, font_size, alpha, text_area);
+                        }
+                    }
+                    CursorShape::Hidden => {} // Block is handled seperately
                 }
             }
         }
@@ -901,6 +944,14 @@ where
 
         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+        // gr08: typing shows the cursor steadily and restarts its blink.
+        if self.cursor_animation != CursorAnimation::Off
+            && state.is_focused
+            && matches!(event, Event::Keyboard(KeyEvent::KeyPressed { .. }))
+        {
+            state.cursor_anim.key_pressed(Instant::now());
+            shell.request_redraw();
+        }
         match event {
             Event::Window(event) => match event {
                 cosmic::iced::window::Event::Focused => {
@@ -908,7 +959,16 @@ where
                         shell.publish(on_window_focused());
                     }
                 }
-                cosmic::iced::window::Event::RedrawRequested(_) => {
+                cosmic::iced::window::Event::RedrawRequested(now) => {
+                    // gr08: step the cursor's trail and blink.
+                    if self.cursor_animation != CursorAnimation::Off {
+                        let frame = cursor_frame(self.terminal, &terminal);
+                        match state.cursor_anim.step(*now, frame, self.cursor_animation, state.is_focused) {
+                            Some(cosmic::iced::window::RedrawRequest::NextFrame) => shell.request_redraw(),
+                            Some(at) => shell.request_redraw_at(at),
+                            None => {}
+                        }
+                    }
                     if is_mouse_mode {
                         state.autoscroll.stop();
                     } else {
@@ -1951,6 +2011,7 @@ pub struct State {
     scrollbar_rect: Cell<Rectangle<f32>>,
     autoscroll: DragAutoscroll,
     preedit: Option<input_method::Preedit>,
+    cursor_anim: CursorAnim,
 }
 
 impl State {
@@ -1966,6 +2027,7 @@ impl State {
             scrollbar_rect: Cell::new(Rectangle::default()),
             autoscroll: DragAutoscroll::new(AUTOSCROLL_INTERVAL),
             preedit: None,
+            cursor_anim: CursorAnim::default(),
         }
     }
 }
@@ -2267,4 +2329,134 @@ mod tests {
         assert_eq!(delta, 1);
         assert!((remainder - 0.25).abs() < f32::EPSILON);
     }
+}
+
+/// gr08: the cursor as drawn (see the end of `draw`), relative to the text
+/// area, for the trail.
+fn cursor_frame(id: &Mutex<Terminal>, terminal: &Terminal) -> CursorFrame {
+    let term = terminal.term.lock();
+    let cursor = term.renderable_content().cursor;
+    let scrolled = term.grid().display_offset() > 0;
+    let selecting = term.selection.is_some();
+    drop(term);
+    let size = terminal.size();
+    let (w, h) = (size.cell_width, size.cell_height);
+    let line = cursor.point.line.0;
+    let at = Point::new(
+        (cursor.point.column.0 as f32 * w).floor(),
+        (line as f32 * h).floor(),
+    );
+    let rect = match cursor.shape {
+        _ if scrolled => None,
+        CursorShape::Hidden => None,
+        CursorShape::Beam => Some(Rectangle::new(at, Size::new(1.0, h))),
+        CursorShape::Underline => Some(Rectangle::new(
+            Point::new(at.x, ((line + 1) as f32 * h).floor()),
+            Size::new(w, 1.0),
+        )),
+        CursorShape::Block | CursorShape::HollowBlock => Some(Rectangle::new(at, Size::new(w, h))),
+    };
+    CursorFrame {
+        rect,
+        terminal: id as *const Mutex<Terminal> as usize,
+        geometry: [w, h, size.width as f32, size.height as f32],
+        snap: selecting,
+    }
+}
+
+/// gr08: the cursor trail, a quadrilateral (kitty's, as a triangle fan).
+fn draw_trail(
+    renderer: &mut Renderer,
+    origin: Point,
+    corners: [Point; 4],
+    color: Color,
+    clip: Rectangle,
+) {
+    use cosmic::iced::advanced::graphics::{
+        color as packed,
+        mesh::{self, Renderer as _},
+    };
+    let color = packed::pack(color);
+    let vertices = corners
+        .iter()
+        .map(|p| mesh::SolidVertex2D {
+            position: [origin.x + p.x, origin.y + p.y],
+            color,
+        })
+        .collect();
+    renderer.draw_mesh(mesh::Mesh::Solid {
+        buffers: mesh::Indexed {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+        },
+        transformation: cosmic::iced::core::Transformation::IDENTITY,
+        clip_bounds: clip,
+    });
+}
+
+/// gr08: the focused block cursor at the blink's opacity, over the text:
+/// its cell in the cursor's colors, as COSMIC Terminal bakes them.
+fn draw_block_cursor(
+    renderer: &mut Renderer,
+    cell: &crate::terminal::CursorCell,
+    bounds: Rectangle,
+    font_size: f32,
+    alpha: f32,
+    clip: Rectangle,
+) {
+    use cosmic::iced::{
+        Font, Pixels,
+        alignment::Vertical,
+        font::Weight,
+        widget::text::{Alignment, Ellipsize, LineHeight, Shaping, Wrapping},
+    };
+    if alpha <= 0.0 {
+        return;
+    }
+    let color = |c: cosmic_text::Color| {
+        Color::from_rgba8(c.r(), c.g(), c.b(), alpha * f32::from(c.a()) / 255.0)
+    };
+    renderer.with_layer(clip, |renderer| {
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                ..Default::default()
+            },
+            color(cell.bg),
+        );
+        if cell.text.trim().is_empty() {
+            return;
+        }
+        let weight = match cell.weight.0 {
+            ..=150 => Weight::Thin,
+            ..=250 => Weight::ExtraLight,
+            ..=350 => Weight::Light,
+            ..=450 => Weight::Normal,
+            ..=550 => Weight::Medium,
+            ..=650 => Weight::Semibold,
+            ..=750 => Weight::Bold,
+            ..=850 => Weight::ExtraBold,
+            _ => Weight::Black,
+        };
+        renderer.fill_text(
+            cosmic::iced::core::Text {
+                content: cell.text.clone(),
+                bounds: Size::new(bounds.width * 2.0, bounds.height),
+                size: Pixels(font_size),
+                line_height: LineHeight::Absolute(Pixels(bounds.height)),
+                font: Font {
+                    weight,
+                    ..Font::MONOSPACE
+                },
+                align_x: Alignment::Left,
+                align_y: Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::None,
+                ellipsize: Ellipsize::None,
+            },
+            bounds.position(),
+            color(cell.fg),
+            clip,
+        );
+    });
 }

@@ -207,6 +207,17 @@ impl TerminalPaneGrid {
     }
 }
 
+/// gr08: the focused block cursor, drawn over its cell by the widget: the
+/// colors COSMIC Terminal would give the cell, and what the cell holds.
+#[derive(Debug, Clone)]
+pub struct CursorCell {
+    pub fg: cosmic_text::Color,
+    pub bg: cosmic_text::Color,
+    pub text: String,
+    pub weight: Weight,
+    pub wide: bool,
+}
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Metadata {
     pub bg: cosmic_text::Color,
@@ -247,6 +258,12 @@ pub struct Terminal {
     pub regex_matches: Vec<alacritty_terminal::term::search::Match>,
     pub active_regex_match: Option<alacritty_terminal::term::search::Match>,
     pub active_hyperlink_id: Option<String>,
+    /// gr08: the focused block cursor is drawn by the widget over the text
+    /// (so it can fade) instead of being baked into its cell's colors.
+    pub cursor_overlay: bool,
+    /// gr08: with `cursor_overlay`, what the block cursor shows, from the
+    /// last update.
+    pub cursor_cell: Option<CursorCell>,
     bold_font_weight: Weight,
     buffer: Arc<Buffer>,
     is_focused: bool,
@@ -365,6 +382,8 @@ impl Terminal {
             use_bright_bold,
             zoom_adj: Default::default(),
             is_focused: true,
+            cursor_overlay: false,
+            cursor_cell: None,
         })
     }
 
@@ -784,6 +803,7 @@ impl Terminal {
             let mut last_point = None;
             let mut text = String::from(LRI);
             let mut attrs_list = AttrsList::new(&self.default_attrs);
+            let mut cursor_cell = None;
             {
                 let mut term = self.term.lock();
                 //TODO: use damage?
@@ -881,6 +901,7 @@ impl Terminal {
                         && term.renderable_content().cursor.shape == CursorShape::Block
                         && self.is_focused
                     {
+                        let cell_colors = (fg, bg);
                         //Use specific cursor color if requested
                         if term.colors()[NamedColor::Cursor].is_some() {
                             fg = bg;
@@ -906,6 +927,23 @@ impl Terminal {
                         if contrast < MIN_CURSOR_CONTRAST {
                             fg = convert_color(&self.colors, Color::Named(NamedColor::Background));
                             bg = convert_color(&self.colors, Color::Named(NamedColor::Foreground));
+                        }
+                        if self.cursor_overlay {
+                            let weight = if indexed.cell.flags.contains(Flags::BOLD) {
+                                self.bold_font_weight
+                            } else if indexed.cell.flags.contains(Flags::DIM) {
+                                self.dim_font_weight
+                            } else {
+                                self.default_attrs.weight
+                            };
+                            cursor_cell = Some(CursorCell {
+                                fg,
+                                bg,
+                                text: text[start..].to_string(),
+                                weight,
+                                wide: indexed.cell.flags.contains(Flags::WIDE_CHAR),
+                            });
+                            (fg, bg) = cell_colors;
                         }
                     }
 
@@ -981,6 +1019,7 @@ impl Terminal {
                     last_point = Some(indexed.point);
                 }
             }
+            self.cursor_cell = cursor_cell;
 
             //TODO: do not repeat!
             while line_i >= buffer.lines.len() {
